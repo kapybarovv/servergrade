@@ -59,6 +59,21 @@ upload_result_assets || fail 'upload failed'
 [[ $(sed -n '2p' "$TEST_DATA/uploads") != *'preview_png@'* ]] || fail 'social card uploaded twice'
 [[ $(cat "$SUMMARY_DIR/asset-1.png.base64") == $(base64 < "$TEST_DATA/report.png" | tr -d '\r\n') ]] || fail 'PNG base64 changed'
 
+# A rejected raster leaves its original SVG available at the same position.
+: > "$TEST_DATA/uploads"
+curl() {
+    printf '%s\n' "$*" >> "$TEST_DATA/uploads"
+    if [[ "$*" == *'position=1'*'preview_png@'* ]]; then
+        printf '400'
+        return 22
+    fi
+}
+upload_result_assets >/dev/null || fail 'SVG-only fallback upload failed'
+[[ $(wc -l < "$TEST_DATA/uploads") -eq 3 ]] || fail 'raster rejection did not retry exactly one page'
+[[ $(sed -n '2p' "$TEST_DATA/uploads") == *'token=test-token'*'position=1'*'svg@'* ]] || fail 'fallback lost token, position or SVG'
+[[ $(sed -n '2p' "$TEST_DATA/uploads") != *'png@'* ]] || fail 'fallback included the rejected PNG'
+[[ $(sed -n '3p' "$TEST_DATA/uploads") == *'position=2'*'png@'* ]] || fail 'next page did not upload with its PNG'
+
 # An unavailable or hung converter can never prevent using its SVG source.
 unset -f timeout rsvg-convert
 if command -v timeout >/dev/null; then
@@ -78,6 +93,23 @@ SH
     (( SECONDS - start < 5 )) || fail 'a hung renderer exceeded its time budget'
     [[ -s "$TEST_DATA/report.svg" && -s "$TEST_DATA/report.png" ]] || fail 'a raster timeout destroyed a completed file'
 fi
+
+# The site's asset limit cannot discard the tail of a per-test album.
+(
+    mt_album_plan() {
+        MT_PAGE_IDX=()
+        local i
+        for ((i=0; i<selected; i++)); do MT_PAGE_IDX+=( "$i" ); done
+    }
+    spin_run() { shift; "$@"; }
+    step_build_pages() { printf 'per-test\n'; }
+    step_build_grouped_pages() { printf 'grouped\n'; }
+    step_build_svg() { fail 'unexpected single-page layout'; }
+    MT_ALBUM=1
+    [[ $(selected=7 SERVERGRADE_PUBLISH=1 build_report_pages) == per-test ]] || fail 'eight-page public album should preserve its layout'
+    [[ $(selected=8 SERVERGRADE_PUBLISH=1 build_report_pages | tail -n 1) == grouped ]] || fail 'oversized public album should be grouped'
+    [[ $(selected=11 SERVERGRADE_PUBLISH=0 build_report_pages) == per-test ]] || fail 'local-only album should keep every page'
+) || exit 1
 
 # The report link is available before optional rendering and image uploads.
 # Absence of a renderer still publishes and uploads the SVG.

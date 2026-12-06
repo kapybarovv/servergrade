@@ -224,6 +224,7 @@ for jobs in 2 3; do
     printf 'PASS: %s probes overlap, capacity is enforced, heavy tests run alone, logs and metrics stay isolated\n' "$name"
 done
 
+
 start_case failure
 finish_case failure
 grep -Fq $'run_ip_region\tвыполнен\tвыполнен' "$TEST_ROOT/failure/statuses" || fail 'Successful job lost its status'
@@ -295,3 +296,75 @@ for name in full single; do
     done
     printf 'PASS: %s run_all keeps test output and publishes exactly one report\n' "$name"
 done
+
+# Test automatic execution using the same offline jobs as the menu above.
+render_and_upload_summary() {
+    printf 'publish\n' >> "$TEST_DATA/publish"
+    [[ "$TEST_MODE" == publish-failure ]] && return 1
+    [[ "$SERVERGRADE_PUBLISH" == 1 ]] || return 0
+    printf 'https://servergrade.test/test/12345678' > "$SUMMARY_DIR/url.txt"
+}
+integration_job() {
+    printf '\033[32mINTEGRATION %s\033[0m\n' "$1"
+    [[ "$TEST_MODE" == partial && "$1" == run_censorcheck_geoblock ]] && return 7
+    return 0
+}
+export -f integration_job
+
+for name in all partial publish-failure local invalid; do
+    TEST_DATA="$TEST_ROOT/automatic-$name"
+    mkdir -p "$TEST_DATA"
+    export TEST_DATA TEST_MODE="$name" TMPDIR="$TEST_DATA"
+    SERVERGRADE_PUBLISH=1
+    SERVERGRADE_JOBS=1
+    args=( --non-interactive --tests 1 )
+    case "$name" in
+        all) args=( --non-interactive ); SERVERGRADE_JOBS=3; expected=0 ;;
+        partial) args=( --non-interactive --tests 1-2,2 ); expected=3 ;;
+        publish-failure) expected=1 ;;
+        local) SERVERGRADE_PUBLISH=0; expected=0 ;;
+        invalid) args=( --non-interactive --tests 1,11-99999999999 ); expected=2 ;;
+    esac
+    rc=0
+    (trap - EXIT; mt_cli "${args[@]}") > "$TEST_DATA/console" 2>&1 || rc=$?
+    if (( rc != expected )); then
+        cat "$TEST_DATA/console" >&2
+        fail "$name: automatic run exited $rc, expected $expected"
+    fi
+    if [[ "$name" == invalid ]]; then
+        [[ ! -e "$TEST_DATA/install" && ! -e "$TEST_DATA/publish" ]] || fail 'invalid selection launched tests'
+        continue
+    fi
+    [[ $(<"$TEST_DATA/publish") == publish ]] || fail "$name: run must attempt publication once"
+    if [[ "$name" == all || "$name" == partial ]]; then
+        [[ $(tail -n1 "$TEST_DATA/console") == SERVERGRADE_REPORT_URL=https://servergrade.test/test/12345678 ]] || fail "$name: missing final report URL"
+    else
+        ! grep -Fq 'SERVERGRADE_REPORT_URL=' "$TEST_DATA/console" || fail "$name: unexpected report URL"
+    fi
+    grep -Fq 'INTEGRATION run_ip_region' "$TEST_DATA/console" || fail "$name: missing test output"
+    ! LC_ALL=C grep -q $'\033' "$TEST_DATA/console" || fail "$name: contains terminal controls"
+    if [[ "$name" == all ]]; then
+        [[ $(grep -c 'INTEGRATION run_' "$TEST_DATA/console") == 11 ]] || fail 'automatic default did not run the full catalog'
+    elif [[ "$name" == partial ]]; then
+        [[ $(grep -c 'INTEGRATION run_' "$TEST_DATA/console") == 2 ]] || fail 'range selection did not deduplicate tests'
+    fi
+done
+printf 'PASS: no-prompt runs publish all or selected tests, report partial failures and print a stable URL\n'
+
+# Simulate Debian dependency installation for an unprivileged automation user.
+TEST_DATA="$TEST_ROOT/automatic-apt"
+mkdir -p "$TEST_DATA"
+printf '#!/bin/sh\nprintenv DEBIAN_FRONTEND NEEDRESTART_MODE UCF_FORCE_CONFFOLD >> "$TEST_DATA/apt"\nprintf "%%s\\n" "$*" >> "$TEST_DATA/apt"\n' > "$TEST_DATA/apt-get"
+printf '#!/bin/sh\n[ "$1" = -n ] || exit 99\nshift\nexec "$@"\n' > "$TEST_DATA/sudo"
+chmod +x "$TEST_DATA/apt-get" "$TEST_DATA/sudo"
+(
+    export TEST_DATA PATH="$TEST_DATA:$PATH"
+    id() { printf '1000\n'; }
+    detect_pkg_manager() { printf 'apt\n'; }
+    MT_NON_INTERACTIVE=1
+    install_package iperf3 </dev/null
+) > "$TEST_DATA/console" 2>&1 || fail 'automatic apt install required input'
+grep -Fq 'noninteractive' "$TEST_DATA/apt" || fail 'apt prompts were not disabled'
+grep -Fq -- '--force-confold' "$TEST_DATA/apt" || fail 'apt may prompt for configuration'
+grep -Fq 'install -y iperf3' "$TEST_DATA/apt" || fail 'iperf3 dependency was not installed'
+printf 'PASS: automation installs dependencies through sudo -n and noninteractive apt\n'

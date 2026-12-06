@@ -32,7 +32,7 @@ ensure_utf8_locale
 #  ServerGrade — интерактивная диагностика сервера
 # ============================================================
 
-SCRIPT_VERSION="1.6.2"
+SCRIPT_VERSION="1.7.0"
 REPO_URL="https://raw.githubusercontent.com/kapybarovv/servergrade/main/servergrade.sh"
 
 # Цвета
@@ -52,6 +52,7 @@ MT_UA="Mozilla/5.0 (X11; Linux x86_64) servergrade/${SCRIPT_VERSION}"
 SERVERGRADE_PUBLISH="${SERVERGRADE_PUBLISH:-1}"
 SERVERGRADE_PUBLISH_URL="${SERVERGRADE_PUBLISH_URL:-https://servergrade.cc/api/results}"
 MT_RUN_ID=""
+MT_NON_INTERACTIVE=0
 # Независимые IP-проверки выполняются пулом; нагрузочные замеры — отдельно.
 SERVERGRADE_JOBS="${SERVERGRADE_JOBS:-2}"
 case "$SERVERGRADE_JOBS" in 1|2|3|4) ;; *) SERVERGRADE_JOBS=2 ;; esac
@@ -236,6 +237,12 @@ apt_install_package() {
     local pkg="$1"; shift
     local -a elevate=( "$@" )
     local -a update_opts=( -o Acquire::Retries=3 --allow-releaseinfo-change )
+    local -a install_opts=( install -y "$pkg" )
+    local -a apt_env=( DEBIAN_FRONTEND=noninteractive )
+    if (( MT_NON_INTERACTIVE )); then
+        install_opts=( -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${install_opts[@]}" )
+        apt_env+=( NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 )
+    fi
 
     if (( APT_INDEX_READY == 0 )); then
         echo -e "${CYAN}Обновляю индекс APT...${NC}"
@@ -243,8 +250,8 @@ apt_install_package() {
         APT_INDEX_READY=1
     fi
 
-    "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get \
-        -o Acquire::Retries=3 install -y "$pkg" && return 0
+    "${elevate[@]}" env "${apt_env[@]}" apt-get \
+        -o Acquire::Retries=3 "${install_opts[@]}" && return 0
 
     # Репозиторий мог удалить старую ревизию между обновлениями зеркал, либо
     # transparent proxy провайдера отдал закешированный Packages index.
@@ -255,8 +262,8 @@ apt_install_package() {
         -o Acquire::http::No-Cache=true \
         -o Acquire::https::No-Cache=true \
         --allow-releaseinfo-change update || return 1
-    "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get \
-        -o Acquire::Retries=5 --fix-missing install -y "$pkg" && return 0
+    "${elevate[@]}" env "${apt_env[@]}" apt-get \
+        -o Acquire::Retries=5 --fix-missing "${install_opts[@]}" && return 0
 
     # После EOL security-архив старого Debian иногда ещё публикует индекс со
     # ссылками на уже снятые .deb. Не переписываем sources.list: задаём базовый
@@ -269,10 +276,10 @@ apt_install_package() {
     [[ -r /etc/os-release ]] && codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release | tr -d '"' | head -1)
     if [[ -n "$codename" ]]; then
         echo -e "${YELLOW}Security-ревизия недоступна — пробую базовый репозиторий ${codename}...${NC}"
-        "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get \
+        "${elevate[@]}" env "${apt_env[@]}" apt-get \
             -o Acquire::Retries=5 \
             -o APT::Default-Release="${codename}" \
-            --allow-downgrades --fix-missing install -y "$pkg" && return 0
+            --allow-downgrades --fix-missing "${install_opts[@]}" && return 0
     fi
     return 1
 }
@@ -284,7 +291,10 @@ install_package() {
 
     local elevate=()
     if [[ "$(id -u)" -ne 0 ]]; then
-        if command -v sudo &>/dev/null; then elevate=(sudo); else
+        if command -v sudo &>/dev/null; then
+            elevate=(sudo)
+            (( MT_NON_INTERACTIVE )) && elevate+=(-n)
+        else
             echo -e "${RED}Для установки ${pkg} нужны root-права или sudo.${NC}"
             return 1
         fi
@@ -347,7 +357,8 @@ test_deps() {
 # Чего не хватает для перечисленных тестов (список команд через пробел, без повторов).
 # curl в базе всегда: на нём держится сама сводка — гео, аплоад картинки, шрифты.
 missing_deps_for() {
-    local fn d; local -a want=( curl script setsid ) out=()
+    local fn d; local -a want=( curl setsid ) out=()
+    (( MT_NON_INTERACTIVE )) || want+=( script )
     for fn in "$@"; do
         for d in $(test_deps "$fn"); do
             [[ " ${want[*]} " == *" $d "* ]] || want+=( "$d" )
@@ -669,7 +680,7 @@ mt_test_is_probe() {
 }
 
 mt_export_test_functions() {
-    export RED GREEN YELLOW CYAN BOLD NC SCRIPT_VERSION APT_INDEX_READY SCRIPT_CAPTURE SERVERGRADE_YABS_TIMEOUT
+    export RED GREEN YELLOW CYAN BOLD NC SCRIPT_VERSION APT_INDEX_READY SCRIPT_CAPTURE SERVERGRADE_YABS_TIMEOUT MT_NON_INTERACTIVE
     export -f capture_test mt_follow_test_log mt_signal_test_groups print_separator check_and_install install_package apt_install_package detect_pkg_manager
     export -f mt_download_test_script mt_run_remote_script
     export -f run_ip_region run_censorcheck_geoblock run_censorcheck_dpi run_censorcheck_tlab
@@ -771,7 +782,7 @@ mt_run_parallel_tests() {
     local rows=24 cols=80 panel_top=22 tty=0 stop=0 skip=0 last_ping=$SECONDS monitor=0
     local old_int old_term old_hup old_exit
     local -a job_state=() job_pid=() job_group=() job_started=() job_line=()
-    case "$jobs" in 2|3|4) ;; *) return 2 ;; esac
+    case "$jobs" in 1|2|3|4) ;; *) return 2 ;; esac
     command -v setsid >/dev/null 2>&1 || { printf 'Для параллельного запуска нужен setsid (util-linux).\n'; return 1; }
     # Без job control фоновый процесс не становится лидером группы до setsid.
     # Поэтому и util-linux, и BusyBox делают exec без промежуточного fork,
@@ -781,11 +792,11 @@ mt_run_parallel_tests() {
     mt_export_test_functions
     for i in "${!test_funcs[@]}"; do job_state[$i]=queued; job_line[$i]=1; done
     old_int=$(trap -p INT); old_term=$(trap -p TERM); old_hup=$(trap -p HUP); old_exit=$(trap -p EXIT)
-    trap 'skip=1' INT
+    if (( MT_NON_INTERACTIVE )); then trap 'stop=130' INT; else trap 'skip=1' INT; fi
     trap 'stop=143' TERM
     trap 'stop=129' HUP
     trap 'mt_parallel_stop_jobs' EXIT
-    if [[ -t 1 && "${TERM:-}" != dumb ]]; then
+    if (( ! MT_NON_INTERACTIVE )) && [[ -t 1 && "${TERM:-}" != dumb ]]; then
         tty=1; rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
         (( rows < 10 )) && rows=24; (( cols < 48 )) && cols=48
         panel_top=$((rows-2))
@@ -957,9 +968,26 @@ mt_select_tests() {
     done
 }
 
+mt_select_automated_tests() {
+    local selection="$1" count="$2" range start end i
+    local -a ranges
+    if [[ -z "$selection" ]]; then
+        for ((i=0; i<count; i++)); do MT_SEL[i]=1; done
+        return 0
+    fi
+    [[ "$selection" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || return 2
+    IFS=, read -r -a ranges <<< "$selection"
+    for range in "${ranges[@]}"; do
+        start="${range%%-*}"; end="${range##*-}"
+        [[ "$start" =~ ^[1-9][0-9]?$ && "$end" =~ ^[1-9][0-9]?$ ]] || return 2
+        (( start <= end && end <= count )) || return 2
+        for ((i=start-1; i<end; i++)); do MT_SEL[i]=1; done
+    done
+}
+
 run_all() {
     local single="${1:-}"
-    [[ -n "$single" ]] || print_separator "МУЛЬТИТЕСТ — выбор тестов"
+    [[ -n "$single" ]] || (( MT_NON_INTERACTIVE )) || print_separator "МУЛЬТИТЕСТ — выбор тестов"
 
     # --- Полный каталог тестов (порядок = нумерация в главном меню) ---
     # Оценки времени грубые, порядок величины: нужны, чтобы прикинуть цену выбора.
@@ -983,7 +1011,12 @@ run_all() {
     # --- Выбор тестов ---
     local -a MT_SEL=()
     local k idx
-    if [[ "$single" =~ ^([1-9]|1[01])$ ]]; then
+    if (( MT_NON_INTERACTIVE )); then
+        mt_select_automated_tests "$single" "$catalog_total" || {
+            printf 'Неверный --tests. Укажите номера от 1 до %s, например 1,3,7-9.\n' "$catalog_total" >&2
+            return 2
+        }
+    elif [[ "$single" =~ ^([1-9]|1[01])$ ]]; then
         MT_SEL[$((single - 1))]=1
     elif [[ -t 0 && -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
         if ! mt_select_tests; then
@@ -1047,7 +1080,9 @@ run_all() {
         printf "    ${GREEN}%2d.${NC} %s\n" "$((k + 1))" "${test_names[$k]}"
     done
     echo ""
-    if (( SERVERGRADE_JOBS > 1 && ${#test_funcs[@]} > 1 )); then
+    if (( MT_NON_INTERACTIVE )); then
+        printf '  Автоматический режим · до %s параллельных IP-проверок\n' "$SERVERGRADE_JOBS"
+    elif (( SERVERGRADE_JOBS > 1 && ${#test_funcs[@]} > 1 )); then
         echo -e "  Параллельно до ${BOLD}${SERVERGRADE_JOBS}${NC} IP-проверок. Замеры производительности — отдельно."
         echo -e "  ${YELLOW}Ctrl+C${NC} — пропустить активные тесты; остальные продолжатся автоматически."
     else
@@ -1076,7 +1111,7 @@ run_all() {
     test_metric=()
     test_log=()
 
-    detect_script_flavor
+    (( MT_NON_INTERACTIVE )) || detect_script_flavor
 
     local total=${#test_funcs[@]}
     local i total_weight=0 done_weight=0
@@ -1088,7 +1123,7 @@ run_all() {
         test_log[$i]="$SUMMARY_DIR/test-$((i+1)).log"
     done
 
-    if (( SERVERGRADE_JOBS > 1 && total > 1 )); then
+    if (( MT_NON_INTERACTIVE || (SERVERGRADE_JOBS > 1 && total > 1) )); then
         local runner_rc=0
         mt_run_parallel_tests "$SERVERGRADE_JOBS" || runner_rc=$?
         if (( runner_rc != 0 )); then
@@ -1158,8 +1193,21 @@ run_all() {
 
     echo ""
     echo -e "${GREEN}${BOLD}Все тесты завершены! (${total}/${total})${NC}"
-    render_and_upload_summary
+    local report_rc=0
+    render_and_upload_summary || report_rc=$?
     mt_run_activity end
+    if (( MT_NON_INTERACTIVE )); then
+        local url
+        if [[ -s "$SUMMARY_DIR/url.txt" ]]; then
+            url=$(<"$SUMMARY_DIR/url.txt")
+            [[ "$url" == https://* ]] && printf 'SERVERGRADE_REPORT_URL=%s\n' "$url"
+        fi
+        (( report_rc == 0 )) || return "$report_rc"
+        for k in "${!test_status[@]}"; do
+            [[ "${test_status[$k]}" == "выполнен" ]] || return 3
+        done
+    fi
+    return 0
 }
 
 # ============================================================
@@ -1772,8 +1820,8 @@ publish_result_page() {
 }
 
 upload_result_assets() {
-    local id token endpoint file name png encoded preview_encoded pos=0 failed=0
-    local -a png_fields
+    local id token endpoint file name png encoded preview_encoded http_code pos=0 failed=0
+    local -a asset_fields png_fields
     id=$(cat "$SUMMARY_DIR/public-id.txt" 2>/dev/null); token=$(cat "$SUMMARY_DIR/upload-token.txt" 2>/dev/null)
     [[ "$id" =~ ^[0-9]{8}$ && -n "$token" ]] || return 1
     endpoint="${SERVERGRADE_PUBLISH_URL%/api/results}/api/results/${id}/assets"
@@ -1781,7 +1829,8 @@ upload_result_assets() {
         [[ -s "$file" ]] || continue
         [[ "$file" == *.png ]] && file="${file%.png}.svg"
         [[ -s "$file" ]] || continue
-        pos=$((pos+1)); (( pos <= 8 )) || break
+        pos=$((pos+1))
+        (( pos <= MT_PUBLIC_PAGE_LIMIT )) || { failed=1; break; }
         name=$(basename "$file" .svg); name=${name#??-}; name=${name//-/ }
         png="${file%.svg}.png"; png_fields=()
         # PNG передаётся вместе с SVG одним запросом и одним upload token.
@@ -1798,9 +1847,20 @@ upload_result_assets() {
                 png_fields+=( --data-urlencode "preview_png@$preview_encoded" )
             fi
         fi
-        curl -fsS --max-time 45 -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+        asset_fields=( -fsS --max-time 45 -X POST -H 'Content-Type: application/x-www-form-urlencoded'
             --data-urlencode "token=$token" --data-urlencode "position=$pos" \
-            --data-urlencode "name=$name" --data-urlencode "svg@$file" "${png_fields[@]}" "$endpoint" >/dev/null || failed=1
+            --data-urlencode "name=$name" --data-urlencode "svg@$file" )
+        if http_code=$(curl "${asset_fields[@]}" "${png_fields[@]}" -o /dev/null -w '%{http_code}' "$endpoint"); then
+            continue
+        fi
+        # При отклонении формы Worker ничего не сохранил. Повтор с исходным
+        # SVG оставляет страницу доступной для скачивания и конвертации.
+        if (( ${#png_fields[@]} )) && [[ "$http_code" == 400 || "$http_code" == 413 ]] &&
+            curl "${asset_fields[@]}" -o /dev/null "$endpoint"; then
+            printf '  Страница %s загружена в SVG. PNG доступен на сайте.\n' "$pos"
+        else
+            failed=1
+        fi
     done < "$SUMMARY_DIR/pages.list"
     (( pos > 0 && failed == 0 ))
 }
@@ -3352,7 +3412,7 @@ spin_run() {
     local log="${SUMMARY_DIR:-/tmp}/step.log" rc t0
     t0=$SECONDS
 
-    if [[ ! -t 1 ]]; then
+    if (( MT_NON_INTERACTIVE )) || [[ ! -t 1 ]]; then
         echo -e "  ${msg}..."
         "$@" >"$log" 2>&1; rc=$?
         [[ $rc -eq 0 ]] && echo -e "  ${GREEN}готово${NC}" || echo -e "  ${RED}не вышло${NC}"
@@ -3417,6 +3477,7 @@ MT_PAGE_SCALE="${MT_PAGE_SCALE:-2}"
 # 0 = одна длинная картинка.
 MT_ALBUM="${MT_ALBUM:-2}"
 MT_ALBUM_MAX=64
+MT_PUBLIC_PAGE_LIMIT=8 # Лимит asset uploads у Worker.
 
 # PNG хранится в D1: одна запись не должна превышать 2 МБ. Сначала ограничиваем
 # геометрию, затем при необходимости уменьшаем ширину, сохраняя пропорции.
@@ -3616,12 +3677,17 @@ imgdb_life() {
 
 build_report_pages() {
     mt_album_plan
-    local n=$(( ${#MT_PAGE_IDX[@]} + 1 ))
+    local n=$(( ${#MT_PAGE_IDX[@]} + 1 )) layout="$MT_ALBUM"
+    if [[ "$layout" == "1" && "$SERVERGRADE_PUBLISH" == "1" && -n "$SERVERGRADE_PUBLISH_URL" ]] &&
+        (( n > MT_PUBLIC_PAGE_LIMIT )); then
+        layout=2
+        printf '  Для публикации объединяю тесты по категориям.\n'
+    fi
     if (( n > 1 )); then
-        if [[ "$MT_ALBUM" == "2" ]] && spin_run "Собираю категорийные страницы" step_build_grouped_pages; then
+        if [[ "$layout" == "2" ]] && spin_run "Собираю категорийные страницы" step_build_grouped_pages; then
             return 0
         fi
-        if [[ "$MT_ALBUM" == "1" ]] && (( n <= MT_ALBUM_MAX )) && spin_run "Собираю страницы альбома (${n})" step_build_pages; then
+        if [[ "$layout" == "1" ]] && (( n <= MT_ALBUM_MAX )) && spin_run "Собираю страницы альбома (${n})" step_build_pages; then
             return 0
         fi
     fi
@@ -3631,17 +3697,19 @@ build_report_pages() {
 }
 
 render_and_upload_summary() {
-    local publish=0 published=0 MT_REPORT_FLAG_B64
+    local publish=0 published=0 build_rc=0 MT_REPORT_FLAG_B64
     [[ "$SERVERGRADE_PUBLISH" == "1" && -n "$SERVERGRADE_PUBLISH_URL" ]] && publish=1
     print_separator "Формирую отчёт"
     gather_system_facts
     MT_REPORT_FLAG_B64=$(mt_apple_flag_b64 "$SYS_COUNTRY") || true
     if ! build_report_pages; then
+        build_rc=1
         : > "$SUMMARY_DIR/pages.list"
         echo -e "  ${YELLOW}Не удалось собрать изображения.${NC}"
     fi
-    if (( publish )) && spin_run "Публикую результат на ServerGrade" publish_result_page && print_report_link; then
+    if (( publish )) && spin_run "Публикую результат на ServerGrade" publish_result_page; then
         published=1
+        (( MT_NON_INTERACTIVE )) || print_report_link
     fi
     # SVG уже готов к публикации. PNG дополняет его, только если рендерер
     # установлен. На сайте PNG из SVG можно скачать прямо из браузера.
@@ -3655,7 +3723,9 @@ render_and_upload_summary() {
         return 1
     elif [[ -s "$SUMMARY_DIR/pages.list" ]] && ! spin_run "Загружаю изображения" upload_result_assets; then
         echo -e "  ${YELLOW}Отчёт опубликован, часть изображений не загрузилась.${NC}"
+        if (( MT_NON_INTERACTIVE )); then return 1; fi
     fi
+    (( MT_NON_INTERACTIVE )) && return "$build_rc"
     return 0
 }
 
@@ -3698,8 +3768,45 @@ show_menu() {
 #  Главный цикл
 # ============================================================
 
-# Позволяет подключить функции для тестов: MULTITEST_TEST=1 source multitest.sh
+mt_cli_usage() {
+    cat <<'HELP'
+ServerGrade
+
+  servergrade                                     Интерактивное меню
+  servergrade --non-interactive                   Все тесты и публикация
+  servergrade --non-interactive --tests 1,3,7-9    Выбранные тесты и публикация
+  servergrade --version                           Версия раннера
+
+В автоматическом режиме ссылка выводится как SERVERGRADE_REPORT_URL=...
+Коды выхода: 0 — готово, 1 — ошибка подготовки или отчёта, 2 — неверные
+аргументы, 3 — отчёт сформирован, но не все выбранные тесты выполнены.
+SERVERGRADE_PUBLISH=0 сохраняет результат только на сервере.
+HELP
+}
+
+mt_cli() {
+    case "$1:$#" in
+        --help:1|-h:1) mt_cli_usage; return 0 ;;
+        --version:1) printf 'ServerGrade %s\n' "$SCRIPT_VERSION"; return 0 ;;
+        --non-interactive:1|--non-interactive:3)
+            if (( $# == 1 )) || [[ "$2" == "--tests" && -n "$3" ]]; then
+                export MT_NON_INTERACTIVE=1 NO_COLOR=1
+                RED="" GREEN="" YELLOW="" CYAN="" BOLD="" NC=""
+                run_all "${3:-}" </dev/null
+                return $?
+            fi ;;
+    esac
+    printf 'Неверные аргументы. Список команд: servergrade --help\n' >&2
+    return 2
+}
+
+# Позволяет подключить функции для тестов: MULTITEST_TEST=1 source servergrade.sh
 [[ "${MULTITEST_TEST:-0}" == "1" ]] && return 0 2>/dev/null
+
+if (( $# > 0 )); then
+    mt_cli "$@"
+    exit $?
+fi
 
 # Ctrl+C на приглашении меню убивает скрипт прямо в read, мимо строки с
 # очисткой ниже: блок спонсора остаётся на экране, и шелл потом затирает его

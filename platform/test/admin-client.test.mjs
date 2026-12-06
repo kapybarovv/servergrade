@@ -500,7 +500,7 @@ test("Wrangler-bundled admin pages register working browser handlers", async (su
     assert.match(html, /download="ServerGrade-12345678-1\.png"/);
     assert.match(html, /download="ServerGrade-12345678-1\.svg"/);
     const card = html.match(/<article class="report-card">([\s\S]*?)<\/article>/)[1];
-    assert.ok(card.indexOf('</a><div class="report-downloads">') > 0, "Download links must sit outside the lightbox anchor");
+    assert.match(card, /<\/a>\s*<div class="report-downloads">/, "Download links must sit outside the lightbox anchor");
     assert.match(response.headers.get("x-robots-tag"), /^index/);
     const robots = await worker.fetch(new Request(origin + "/robots.txt"), env);
     assert.ok((await robots.text()).includes("Sitemap: " + origin + "/sitemap.xml"));
@@ -610,53 +610,85 @@ test("Wrangler-bundled admin pages register working browser handlers", async (su
     assertReportScriptsCompile(html);
   });
 
-  await suite.test("SVG-only reports prepare a bounded PNG download in the browser and report errors accessibly", async (t) => {
-    const { env, id, token } = resultEnvironment(t);
-    assert.equal((await worker.fetch(assetRequest(id, token, { png: "" }), env)).status, 201);
-    const html = await (await worker.fetch(new Request(origin + "/test/" + id), env)).text();
+  await suite.test("report exports every page from SVG, including assets with a stored PNG", async (t) => {
+    const { env, id, token } = resultEnvironment(t, "12345678", 2);
+    assert.equal((await worker.fetch(assetRequest(id, token), env)).status, 201);
+    assert.equal((await worker.fetch(assetRequest(id, token, { position: "2", name: "Synthetic network", png: "" }), env)).status, 201);
+    const response = await worker.fetch(new Request(origin + "/test/" + id), env);
+    assert.match(response.headers.get("content-security-policy"), /img-src [^;]*blob:; connect-src 'self'/);
+    const html = await response.text();
     assert.ok(html.includes('data-png-export data-svg="/assets/' + id + '/1.svg"'));
-    assert.ok(!html.includes('<a href="/assets/' + id + '/1.png"'), "A missing stored raster must not become a broken PNG link");
+    assert.ok(html.includes('data-png-export data-svg="/assets/' + id + '/2.svg"'));
+    assert.ok(html.includes('data-report-zip data-filename="ServerGrade-' + id + '.zip"'));
+
     const source = html.match(/<script data-report-png-export>([\s\S]*?)<\/script>/)[1];
-    const button = new Element(), status = new Element(), listeners = new Map(), timers = new Map();
-    const images = [], downloads = [], encodings = [], revoked = [];
-    let timerId = 0;
-    button.dataset = { svg: "/assets/" + id + "/1.svg", filename: "ServerGrade-" + id + "-1.png" };
-    button.closest = () => ({ querySelector: () => status });
-    class RasterImage {
-      constructor() { this.naturalWidth = 2200; this.naturalHeight = 12000; images.push(this); }
-      set src(value) { this.source = value; }
-      removeAttribute() { this.source = ""; }
+    const gallery = new Element(), zip = new Element(), status = new Element();
+    const pages = [1, 2].map(position => {
+      const button = new Element();
+      button.dataset = { svg: "/assets/" + id + "/" + position + ".svg", filename: "ServerGrade-" + id + "-" + position + ".png", page: "Page " + position };
+      button.closest = () => ({ querySelector: () => status });
+      return button;
+    });
+    zip.dataset = { filename: "ServerGrade-" + id + ".zip" };
+    gallery.selectors.set("[data-report-zip]", zip);
+    gallery.selectors.set("[data-zip-status]", status);
+    gallery.querySelectorAll = () => pages;
+    const downloads = [], rendered = [], blobs = new Map(), timers = new Map();
+    let timerId = 0, urlId = 0, broken = "";
+    class TestURL extends URL {
+      static createObjectURL(blob) { const key = "blob:test-" + ++urlId; blobs.set(key, blob); return key; }
+      static revokeObjectURL(key) { blobs.delete(key); }
     }
+    const root = {
+      namespaceURI: "http://www.w3.org/2000/svg", localName: "svg",
+      getAttribute: name => name === "viewBox" ? "0 0 1100 2626" : null,
+      setAttribute() {},
+    };
     const context = createContext({
       document: {
         documentElement: { lang: "ru" }, body: { append() {} },
-        addEventListener: (type, handler) => listeners.set(type, handler),
-        createElement: (tag) => tag === "canvas" ? {
+        querySelector: () => gallery,
+        createElement: tag => tag === "canvas" ? {
           getContext() { return { drawImage() {} }; },
-          toBlob(callback, type) { encodings.push({ width: this.width, height: this.height, type }); callback(new Blob([reportPng], { type })); },
-        } : { click() { downloads.push({ filename: this.download, href: this.href }); }, remove() {} },
+          toBlob(callback, type) { rendered.push([this.width, this.height]); callback(new Blob([reportPng], { type })); },
+        } : { click() { downloads.push({ filename: this.download, blob: blobs.get(this.href) }); }, remove() {} },
       },
-      Image: RasterImage, Blob,
-      URL: { createObjectURL: (blob) => { assert.equal(blob.type, "image/png"); return "blob:synthetic"; }, revokeObjectURL: (url) => revoked.push(url) },
-      setTimeout: (handler) => { timers.set(++timerId, handler); return timerId; }, clearTimeout: (timer) => timers.delete(timer),
+      URL: TestURL, TextEncoder, AbortController, Blob, location: { origin },
+      fetch: async url => new Response(reportSvg, { status: url.endsWith(broken || "never") ? 404 : 200 }),
+      DOMParser: class { parseFromString() { return { documentElement: root, querySelector: () => null }; } },
+      XMLSerializer: class { serializeToString() { return reportSvg; } },
+      Image: class { set src(value) { assert.match(value, /^blob:/); this.onload(); } removeAttribute() {} },
+      setTimeout: handler => { timers.set(++timerId, handler); return timerId; },
+      clearTimeout: timer => timers.delete(timer),
     });
     new Script(source, { filename: "report-png-client-bundled.js" }).runInContext(context);
-    const event = () => ({ target: { closest: () => button }, preventDefault() {} });
-    const pending = listeners.get("click")(event());
-    assert.equal(button.disabled, true); assert.match(status.textContent, /PNG/);
-    assert.equal(button.attributes.get("aria-busy"), "true");
-    images.at(-1).onload(); await pending;
+    const click = button => gallery.listeners.get("click")({ target: { closest: () => button } });
+    const pending = click(pages[0]);
+    assert.ok(zip.disabled && pages.every(button => button.disabled));
+    assert.equal(pages[0].attributes.get("aria-busy"), "true");
+    await pending;
     assert.equal(downloads[0].filename, "ServerGrade-" + id + "-1.png");
-    assert.equal(encodings[0].type, "image/png");
-    assert.ok(encodings[0].width <= 8192 && encodings[0].height <= 8192 && encodings[0].width * encodings[0].height <= 12000000);
-    assert.equal(button.disabled, false); assert.equal(button.attributes.has("aria-busy"), false);
+    assert.equal(downloads[0].blob.type, "image/png");
+    assert.ok(rendered[0][0] > 2000 && rendered[0][0] * rendered[0][1] <= 12_000_000);
     assert.equal(status.attributes.get("role"), "status");
-    for (const timer of timers.values()) timer(); timers.clear();
-    assert.deepEqual(revoked, ["blob:synthetic"]);
-    const failed = listeners.get("click")(event());
-    images.at(-1).onerror(); await failed;
-    assert.equal(downloads.length, 1); assert.equal(button.disabled, false);
-    assert.equal(status.attributes.get("role"), "alert"); assert.match(status.textContent, /SVG/);
+
+    await click(zip);
+    assert.equal(downloads[1].filename, "ServerGrade-" + id + ".zip");
+    assert.equal(downloads[1].blob.type, "application/zip");
+    const bytes = Buffer.from(await downloads[1].blob.arrayBuffer());
+    assert.match(bytes.toString("latin1"), new RegExp("ServerGrade-" + id + "-1.png"));
+    assert.match(bytes.toString("latin1"), new RegExp("ServerGrade-" + id + "-2.png"));
+    assert.equal(bytes.readUInt16LE(bytes.length - 12), 2);
+
+    broken = "/2.svg";
+    await click(zip);
+    assert.equal(downloads.length, 2, "A failed page must never produce an incomplete ZIP");
+    assert.equal(status.attributes.get("role"), "alert");
+    assert.match(status.textContent, /Page 2/);
+    assert.ok(!zip.disabled && pages.every(button => !button.disabled));
+
+    for (const timer of timers.values()) timer();
+    assert.equal(blobs.size, 0);
   });
 
   await suite.test("MP4 banners use inline playback and never an image preload", async () => {

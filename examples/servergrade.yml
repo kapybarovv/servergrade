@@ -1,0 +1,49 @@
+---
+- name: Run ServerGrade and publish reports
+  hosts: all
+  gather_facts: false
+  become: true
+  strategy: free
+  tasks:
+    - name: Create a private runner file
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .servergrade.sh
+      register: runner
+
+    - name: Run the benchmark and collect the report link
+      block:
+        - name: Download ServerGrade
+          ansible.builtin.get_url:
+            url: https://raw.githubusercontent.com/kapybarovv/servergrade/main/servergrade.sh
+            dest: "{{ runner.path }}"
+            mode: "0600"
+
+        - name: Run benchmark
+          ansible.builtin.command:
+            argv: "{{ ['bash', runner.path, '--non-interactive'] + (['--tests', servergrade_tests | string] if servergrade_tests is defined else []) }}"
+          async: 7200
+          poll: 20
+          register: benchmark
+          changed_when: false
+          failed_when: false
+
+        - name: Show report for this server
+          ansible.builtin.debug:
+            msg: "{{ report_links | first | regex_replace('^SERVERGRADE_REPORT_URL=', '') }}"
+          vars:
+            report_links: "{{ benchmark.stdout_lines | default([]) | select('match', '^SERVERGRADE_REPORT_URL=') | list }}"
+          when: report_links | length > 0
+
+        - name: Report a benchmark or upload failure
+          ansible.builtin.fail:
+            msg: >-
+              ServerGrade exited with code {{ benchmark.rc | default(1) }}.
+              {{ benchmark.stderr | default(benchmark.msg | default('')) }}
+              {{ (benchmark.stdout_lines | default([]))[-8:] | join(' ') }}
+          when: benchmark.rc | default(1) not in [0, 3]
+      always:
+        - name: Remove runner file
+          ansible.builtin.file:
+            path: "{{ runner.path }}"
+            state: absent
