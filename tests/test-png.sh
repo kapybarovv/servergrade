@@ -111,6 +111,20 @@ fi
     [[ $(selected=11 SERVERGRADE_PUBLISH=0 build_report_pages) == per-test ]] || fail 'local-only album should keep every page'
 ) || exit 1
 
+# Disney+ uses the same SVG tile layout as the neighboring streaming services.
+(
+    [[ $(brand_slug_for 'Disney Plus') == disneyplus ]] || fail 'Disney Plus alias missing'
+    [[ $(brand_slug_for 'www.disneyplus.com') == disneyplus ]] || fail 'Disney+ domain alias missing'
+    MT_SFILE="$TEST_DATA/media.services"
+    emit_media_services "$(printf '%s\n' 'Media and AI' 'Service:  TikTok   Disney+  Netflix  YouTube' 'Status:   Yes      Yes      Yes      Yes' 'Region:   NL       NL       NL       NL')" || fail 'media fixture parsing failed'
+    grep -Fq $'chip\x1fDisney+\x1fdisneyplus\x1fok\x1fNL\x1f-1' "$MT_SFILE" || fail 'Disney+ media result missing or altered'
+    mt_style_init
+    SVG_BODY=""
+    MT_BRAND_WALL=1 render_services "$MT_SFILE" 0 1 >/dev/null
+    printf '%s\n' "$SVG_BODY" | grep -Eq '<text x="[0-9]+" y="62" text-anchor="middle" fill="#F4F6F4" font-size="11">Disney\+</text>' || fail 'Disney+ is not in the service tile row'
+    printf '%s\n' "$SVG_BODY" | grep -Fq "d=\"${LOGO_PATH[disneyplus]}\"" || fail 'Disney+ tile has no icon'
+) || exit 1
+
 # The report link is available before optional rendering and image uploads.
 # Absence of a renderer still publishes and uploads the SVG.
 gather_system_facts() { SYS_COUNTRY=NL; }

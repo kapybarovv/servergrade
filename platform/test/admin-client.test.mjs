@@ -620,6 +620,12 @@ test("Wrangler-bundled admin pages register working browser handlers", async (su
     assert.ok(html.includes('data-png-export data-svg="/assets/' + id + '/1.svg"'));
     assert.ok(html.includes('data-png-export data-svg="/assets/' + id + '/2.svg"'));
     assert.ok(html.includes('data-report-zip data-filename="ServerGrade-' + id + '.zip"'));
+    const viewer = html.match(/<dialog class="report-lightbox"[\s\S]*?<\/dialog>/)?.[0];
+    assert.ok(viewer, "The viewer must use a native modal to sit above report navigation");
+    assert.match(viewer, /data-lightbox-close[^>]*>\s*<svg/);
+    assert.match(viewer, /data-zoom-out[\s\S]*data-zoom-reset[\s\S]*data-zoom-in/);
+    assert.match(html, /dialog\.showModal\(\)/);
+    assert.match(html, /renderReportPng\(item\.href, signal, normalizeReportDisney\)/);
 
     const source = html.match(/<script data-report-png-export>([\s\S]*?)<\/script>/)[1];
     const gallery = new Element(), zip = new Element(), status = new Element();

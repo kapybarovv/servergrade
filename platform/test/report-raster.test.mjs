@@ -107,3 +107,12 @@ test("invalid sources never reach the canvas", async () => {
   await assert.rejects(malformed.render(source), /Invalid report image dimensions/);
   assert.deepEqual(malformed.canvases, []);
 });
+
+test("a superseded preview stops before fetching or allocating a canvas", async () => {
+  const h = rasterHarness();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(h.render(source, controller.signal), { name: "AbortError" });
+  assert.deepEqual(h.fetched, []);
+  assert.deepEqual(h.canvases, []);
+});

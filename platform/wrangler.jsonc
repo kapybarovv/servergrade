@@ -15,7 +15,7 @@
   "rules": [
     {
       "type": "Text",
-      "globs": ["**/admin-client.js", "**/report-raster.js", "**/report-archive.js", "**/*.generated.css"],
+      "globs": ["**/admin-client.js", "**/report-raster.js", "**/report-archive.js", "**/report-lightbox.js", "**/report-disney.js", "**/*.generated.css"],
       "fallthrough": false
     }
   ],
